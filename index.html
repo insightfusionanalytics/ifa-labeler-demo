@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<!-- IFA video-labeling tool — interactive prototype. Self-contained, no server, no data leaves the page. -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>IFA Labeler (prototype)</title>
+<style>
+  html { background: #fff; color-scheme: light; }
+  body { font-family: Arial, sans-serif; max-width: 880px; margin: 1.5rem auto; padding: 0 1rem; color: #1a1a1a; background: #fff; }
+  h1 { font-size: 20px; font-weight: 500; } h2 { font-size: 15px; font-weight: 500; margin-top: 1.5rem; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+  label { font-size: 13px; color: #555; }
+  input, select, button { font-size: 13px; padding: 5px 8px; border: 1px solid #bbb; border-radius: 6px; }
+  button { background: #f3f3f3; cursor: pointer; } button:hover { background: #e8e8e8; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 13px; margin-top: 8px; }
+  th, td { border: 1px solid #ddd; padding: 5px 8px; text-align: left; }
+  th { background: #f5f5f5; font-weight: 500; }
+  tbody tr { cursor: pointer; }
+  tbody tr.active td { background: #eef5ff; }
+  tbody tr.active td:first-child { box-shadow: inset 3px 0 0 #2b6cb0; }
+  video { width: 100%; max-height: 320px; background: #000; border-radius: 8px; }
+  .seg-frame { width: 64px; background: #fafafa; }
+  .obj { width: 110px; }
+  #out { width: 100%; height: 150px; font-family: monospace; font-size: 12px; }
+  .meter { font-size: 12px; color: #888; } .warn { color: #a32d2d; } .ok { color: #2f7d32; }
+  .banner { background: #f0f6ff; border: 1px solid #cfe0fb; border-radius: 8px; padding: 8px 12px; font-size: 12px; color: #345; }
+  ol.help { font-size: 12px; color: #555; margin: 6px 0 0; padding-left: 18px; }
+  ol.help li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<h1>IFA labeling tool — prototype</h1>
+<p class="banner">Interactive prototype of the IFA video-labeling surface. Everything runs in your browser — nothing is uploaded. Load any video URL to try it.</p>
+<p class="meter">Paste, right-click and drag are disabled. Mark-in/out captures the current playhead frame as a UX demo only — in this prototype it does not prove a frame was actually watched. Frame provenance is enforced server-side in production.</p>
+
+<div class="row">
+  <label>Clip URL</label><input id="src" size="38" placeholder="https://…signed-watermarked.mp4" />
+  <button id="loadBtn">Load</button>
+  <label>Clip id</label><input id="clipId" value="task_0001" size="12" />
+  <label>FPS</label><input id="fps" type="number" value="30" min="1" style="width:60px" />
+</div>
+<p id="vidmsg" class="meter"></p>
+<video id="vid" controls></video>
+
+<h2>Segments</h2>
+<ol class="help">
+  <li>Play or scrub the video, then click a row to make it <b>active</b> (highlighted blue).</li>
+  <li><b>Mark in</b> / <b>Mark out</b> capture the current playhead frame into the active row.</li>
+  <li>Pick the action verb + object, and the left/right hand action.</li>
+  <li>Segments must be contiguous: each row's <i>start</i> = previous row's <i>end</i> + 1. No gaps, no overlaps.</li>
+</ol>
+<div class="row">
+  <button id="inBtn">⤓ Mark in (start)</button>
+  <button id="outBtn">⤒ Mark out (end)</button>
+  <button id="addBtn">+ Add segment</button>
+  <span class="meter" id="pmeter">paste attempts: 0</span>
+</div>
+<div class="table-wrap">
+<table id="segs">
+  <thead><tr><th>start</th><th>end</th><th>action verb</th><th>object</th><th>left hand</th><th>right hand</th><th></th></tr></thead>
+  <tbody></tbody>
+</table>
+</div>
+
+<h2>Export (same schema the engine reads)</h2>
+<div class="row"><button id="expBtn">Export rows + telemetry</button><span class="meter" id="expmsg"></span></div>
+<textarea id="out" readonly></textarea>
+
+<script>
+// Controlled action verbs (IFA house vocabulary, CONTROLLED_VOCAB_SPEC.md §2).
+const VERBS = ["reach for", "grasp", "pick up", "place", "put down", "hold", "move", "transfer",
+  "rotate", "twist", "flip", "push", "pull", "open", "close", "insert", "remove", "pour", "wipe",
+  "fold", "crumple", "press", "release", "stack", "unstack", "sort", "compare", "inspect", "count",
+  "slide", "align", "adjust", "tear", "idle"];
+// Hand columns: same verbs plus the two EXACT reserved tokens (spec §3).
+const HAND = ["Idle", "Not present during task", ...VERBS.filter(v => v !== "idle")];
+
+let pasteAttempts = 0;
+let activeTr = null;
+const telemetry = [];
+const $ = id => document.getElementById(id);
+function log(event, detail) { telemetry.push({ t: new Date().toISOString(), event, detail }); }
+function flash(id, msg, cls) { const el = $(id); el.textContent = msg; el.className = "meter " + (cls || ""); }
+
+// --- lock down the paste/script surface (UX friction, not server-grade prevention) ---
+document.addEventListener("paste", e => {
+  e.preventDefault(); pasteAttempts++;
+  const m = $("pmeter"); m.textContent = "paste attempts: " + pasteAttempts; m.className = "meter warn"; log("paste_attempt", null);
+});
+document.addEventListener("contextmenu", e => e.preventDefault());
+document.addEventListener("dragover", e => e.preventDefault());
+document.addEventListener("drop", e => e.preventDefault());
+
+function videoReady() { const v = $("vid"); return !!v.src && !Number.isNaN(v.duration); }
+function curFrame() { const fps = parseInt($("fps").value, 10) || 30; return Math.round($("vid").currentTime * fps); }
+
+function dropdown(options, kind, cls) {
+  const s = document.createElement("select");
+  s.className = cls;
+  s.appendChild(document.createElement("option"));  // blank = unset
+  for (const o of options) { const op = document.createElement("option"); op.textContent = o; s.appendChild(op); }
+  s.addEventListener("change", () => log("vocab_change", { kind, value: s.value }));
+  return s;
+}
+function frameCell(cls) {
+  const td = document.createElement("td"); const i = document.createElement("input");
+  i.className = "seg-frame " + cls; i.readOnly = true; i.setAttribute("aria-label", cls + " frame");
+  td.appendChild(i); return td;
+}
+function selectCell(options, kind, cls) {
+  const td = document.createElement("td"); td.appendChild(dropdown(options, kind, cls)); return td;
+}
+function objectCell() {
+  const td = document.createElement("td"); const i = document.createElement("input");
+  i.className = "obj"; i.placeholder = "e.g. coin"; i.setAttribute("aria-label", "object");
+  td.appendChild(i); return td;
+}
+
+function setActive(tr) {
+  if (activeTr) activeTr.classList.remove("active");
+  activeTr = tr; if (tr) tr.classList.add("active");
+}
+function addRow() {
+  const tr = document.createElement("tr");
+  tr.append(frameCell("start"), frameCell("end"),
+    selectCell(VERBS, "verb", "verb"), objectCell(),
+    selectCell(HAND, "left", "l"), selectCell(HAND, "right", "r"));
+  const del = document.createElement("td"); const b = document.createElement("button"); b.textContent = "✕";
+  b.addEventListener("click", e => {
+    e.stopPropagation(); const wasActive = tr === activeTr; tr.remove(); log("del_row", null);
+    if (wasActive) setActive(document.querySelector("#segs tbody tr"));
+  });
+  del.appendChild(b); tr.appendChild(del);
+  tr.addEventListener("click", () => setActive(tr));
+  $("segs").tBodies[0].appendChild(tr); log("add_row", null); setActive(tr); return tr;
+}
+function activeRow() { return activeTr || addRow(); }
+
+function markIn() {
+  if (!videoReady()) { flash("vidmsg", "Load a video before marking frames.", "warn"); return; }
+  const f = curFrame(); activeRow().querySelector(".start").value = f; log("mark_in", f);
+}
+function markOut() {
+  if (!videoReady()) { flash("vidmsg", "Load a video before marking frames.", "warn"); return; }
+  const row = activeRow(); const f = curFrame();
+  const start = parseInt(row.querySelector(".start").value, 10);
+  if (!Number.isNaN(start) && f < start) { flash("vidmsg", "Mark out (" + f + ") is before mark in (" + start + ").", "warn"); return; }
+  row.querySelector(".end").value = f; log("mark_out", f);
+}
+
+function mainAction(tr) {
+  const verb = tr.querySelector(".verb").value.trim();
+  const obj = tr.querySelector(".obj").value.trim();
+  return (verb && obj) ? verb + " " + obj : (verb || obj);
+}
+function exportJSON() {
+  const clipId = $("clipId").value;
+  const trs = [...document.querySelectorAll("#segs tbody tr")];
+  const rows = trs.map(tr => ({
+    clip_id: clipId,
+    start: tr.querySelector(".start").value, end: tr.querySelector(".end").value,
+    main: mainAction(tr), left: tr.querySelector(".l").value, right: tr.querySelector(".r").value,
+  }));
+  const incomplete = rows.filter(r => !r.start || !r.end || !r.main).length;
+  $("out").value = JSON.stringify({ rows, telemetry, paste_attempts: pasteAttempts }, null, 2);
+  flash("expmsg", rows.length + " segment(s) exported" + (incomplete ? " — " + incomplete + " incomplete" : ""), incomplete ? "warn" : "ok");
+}
+
+function loadClip() {
+  const url = $("src").value.trim();
+  if (!url) { flash("vidmsg", "Enter a clip URL first.", "warn"); return; }
+  flash("vidmsg", "Loading…", "");
+  $("vid").src = url; log("load_clip", $("clipId").value);
+}
+$("vid").addEventListener("loadeddata", () => flash("vidmsg", "Loaded — " + $("vid").duration.toFixed(1) + "s.", "ok"));
+$("vid").addEventListener("error", () => flash("vidmsg", "Could not load that video URL (format unsupported or blocked).", "warn"));
+
+$("loadBtn").addEventListener("click", loadClip);
+$("inBtn").addEventListener("click", markIn);
+$("outBtn").addEventListener("click", markOut);
+$("addBtn").addEventListener("click", addRow);
+$("expBtn").addEventListener("click", exportJSON);
+addRow();
+</script>
+</body>
+</html>
