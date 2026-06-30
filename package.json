@@ -1,0 +1,11 @@
+{
+  "name": "ifa-labeler-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "IFA video-labeling tool — self-contained browser prototype.",
+  "scripts": {
+    "start": "node server.js",
+    "serve": "node server.js"
+  },
+  "license": "UNLICENSED"
+}
